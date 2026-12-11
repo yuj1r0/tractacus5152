@@ -1,0 +1,9 @@
+name = "logical_probability"
+version = "0.1.0"
+defaultTargets = ["LogicalProbability", "Tractatus5152"]
+
+[[lean_lib]]
+name = "LogicalProbability"
+
+[[lean_lib]]
+name = "Tractatus5152"
