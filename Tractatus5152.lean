@@ -1,414 +1,556 @@
 import LogicalProbability
+import Mathlib.Data.Fintype.BigOperators
+import Mathlib.Analysis.SpecialFunctions.Log.Deriv
+import Mathlib.Analysis.Calculus.MeanValue
+import Mathlib.Tactic.Linarith
+import Mathlib.Tactic.Positivity
+import Mathlib.Tactic.FieldSimp
+import Mathlib.Tactic.Ring
+import Mathlib.Tactic.NormNum
 
-/-!
-# Clean Factorization & Two-Flip Sharpness Boundary (`Tractatus5152`)
-
-A zero-dependency Lean 4.16.0 compilation of the `Tractatus5152` framework
-over the exact ordered field `Q` (matching every definition and theorem of
-the Mathlib formulation, with zero external downloads and zero `sorry`s):
-
-- `FinDist α`, `FinDist.expect`
-- `bias θ := θ - 1 / 2`, `matchProb c θ := 1 / 2 + c * bias θ`
-- `match_prob_factorization`:
-    `E_{μ × ν}[matchProb c θ] = 1 / 2 + E_ν[c] * E_μ[bias θ]`
-- `match_prob_eq_half_iff`:
-    `E_{μ × ν}[matchProb c θ] = 1 / 2 ↔ E_ν[c] = 0 ∨ E_μ[bias θ] = 0`
-- `expect_bias_eq_zero_of_involution`:
-    any weight-preserving involution `σ` complementing `θ` forces `E_μ[bias θ] = 0`
-    (no fixed-point-freeness required!)
-- `tractatus_5152_strengthened`:
-    holds for arbitrary biased / compound propositions and ANY independent choice
-    strategy `ν` (even deterministically picking `+1`)
-- `twoFlipAgree θ := θ ^ 2 + (1 - θ) ^ 2 = 1 / 2 + 2 * bias θ ^ 2`
-- `expect_twoFlipAgree`, `twoFlipAgree_ge_half`, `twoFlipAgree_eq_half_iff_all_fair`:
-    two-flip agreement hits `1 / 2` iff every proposition in the support of `μ`
-    is genuinely unbiased (`θ a = 1 / 2`)
-- **Bridge to `LogicalProbability`**:
-    concrete instantiation on all 16 truth-functions of `(p₂, p₃)` independent of `p₁`,
-    showing single-draw match probability `= 1 / 2` while two-flip agreement `= 5 / 8 > 1 / 2`.
--/
+open scoped BigOperators
 
 namespace Tractatus5152
 
-open LogicalProbability
-
-/-- A finite type with a complete, duplicate-free enumeration (zero-dependency `Fintype`). -/
-class FinEnum (α : Type _) where
-  elems : List α
-  nodup : elems.Nodup
-  complete : ∀ a : α, a ∈ elems
-
-private def finElems : (n : Nat) → List (Fin n)
-  | 0 => []
-  | n + 1 => ⟨0, Nat.zero_lt_succ n⟩ :: (finElems n).map Fin.succ
-
-private theorem finElems_nodup : ∀ n : Nat, (finElems n).Nodup
-  | 0 => List.Pairwise.nil
-  | n + 1 => by
-      simp only [finElems]
-      refine List.nodup_cons.mpr ⟨?_, nodup_map_of_inj (fun _ _ h => Fin.ext (Nat.succ.inj (congrArg Fin.val h))) (finElems_nodup n)⟩
-      intro hmem
-      rcases List.mem_map.mp hmem with ⟨k, _, hk⟩
-      have h0 : k.val + 1 = 0 := congrArg Fin.val hk
-      omega
-
-private theorem finElems_complete : ∀ {n : Nat} (i : Fin n), i ∈ finElems n
-  | 0, i => Fin.elim0 i
-  | _ + 1, ⟨0, _⟩ => List.mem_cons_self _ _
-  | _ + 1, ⟨k + 1, hk⟩ =>
-      List.mem_cons_of_mem _ (List.mem_map.mpr ⟨⟨k, Nat.lt_of_succ_lt_succ hk⟩, finElems_complete _, rfl⟩)
-
-instance (n : Nat) : FinEnum (Fin n) where
-  elems := finElems n
-  nodup := finElems_nodup n
-  complete := finElems_complete
-
-instance : FinEnum Unit where
-  elems := [()]
-  nodup := List.pairwise_singleton _ _
-  complete := fun () => List.mem_cons_self _ _
-
-instance : FinEnum Bool where
-  elems := [false, true]
-  nodup := by decide
-  complete := fun b => by cases b <;> decide
-
-/-- Product enumeration `α × γ` (row-major `flatMap`). -/
-def prodElems {α γ : Type _} (la : List α) (lg : List γ) : List (α × γ) :=
-  la.flatMap fun a => lg.map fun g => (a, g)
-
-instance {α γ : Type _} [FinEnum α] [FinEnum γ] : FinEnum (α × γ) where
-  elems := prodElems (FinEnum.elems (α := α)) (FinEnum.elems (α := γ))
-  nodup := by
-    have aux : ∀ {la : List α} {lg : List γ},
-        la.Nodup → lg.Nodup → (prodElems la lg).Nodup := by
-      intro la lg hla hlg
-      induction la with
-      | nil => exact List.Pairwise.nil
-      | cons a as ih =>
-          have ha_not : a ∉ as := (List.nodup_cons.mp hla).1
-          have has_nd : as.Nodup := (List.nodup_cons.mp hla).2
-          unfold prodElems
-          rw [List.flatMap_cons]
-          have hrow : (lg.map fun g => (a, g)).Nodup :=
-            nodup_map_of_inj (fun _ _ h => (Prod.mk.inj h).2) hlg
-          refine List.pairwise_append.mpr ⟨hrow, ih has_nd, ?_⟩
-          intro p₁ hp₁ p₂ hp₂ heq
-          rcases List.mem_map.mp hp₁ with ⟨g₁, _, rfl⟩
-          rcases List.mem_flatMap.mp hp₂ with ⟨a₂, ha₂, hg₂⟩
-          rcases List.mem_map.mp hg₂ with ⟨g₂, _, rfl⟩
-          have haeq : a = a₂ := (Prod.mk.inj heq).1
-          exact ha_not (haeq ▸ ha₂)
-    exact aux FinEnum.nodup FinEnum.nodup
-  complete := by
-    rintro ⟨a, g⟩
-    unfold prodElems
-    exact List.mem_flatMap.mpr
-      ⟨a, FinEnum.complete a, List.mem_map.mpr ⟨g, FinEnum.complete g, rfl⟩⟩
-
-/-- Sum over all elements of a finite type `α`. -/
-def finSum {α : Type _} [FinEnum α] (f : α → Q) : Q :=
-  sumQ f FinEnum.elems
-
-theorem finSum_prod {α γ : Type _} [FinEnum α] [FinEnum γ] (f : α × γ → Q) :
-    finSum f = finSum fun a : α => finSum fun g : γ => f (a, g) := by
-  unfold finSum
-  change sumQ f (prodElems FinEnum.elems FinEnum.elems) = _
-  unfold prodElems
-  rw [sumQ_flatMap]
-  apply sumQ_congr
-  intro a _
-  rw [sumQ_map]
+noncomputable section
 
 /-- A finite probability distribution over `α`. -/
-structure FinDist (α : Type _) [FinEnum α] where
-  w : α → Q
-  nonneg : ∀ a, (0 : Q) ≤ w a
-  sum_eq_one : finSum w = 1
+structure FinDist (α : Type*) [Fintype α] where
+  w : α → ℝ
+  nonneg : ∀ a, 0 ≤ w a
+  sum_eq_one : ∑ a, w a = 1
 
-/-- Expectation of a rational-valued observable under a finite distribution. -/
-def FinDist.expect {α : Type _} [FinEnum α] (μ : FinDist α) (f : α → Q) : Q :=
-  finSum fun a => μ.w a * f a
+/-- Expectation of a real-valued observable under a finite distribution. -/
+def FinDist.expect {α : Type*} [Fintype α] (μ : FinDist α) (f : α → ℝ) : ℝ :=
+  ∑ a, μ.w a * f a
 
 /-- Signed bias of a proposition/coin with truth probability `θ`: `Δ = θ - 1/2`. -/
-def bias (θ : Q) : Q := θ - 1 / 2
+def bias (θ : ℝ) : ℝ := θ - 1 / 2
 
 /-- Probability that an outcome with bias `θ - 1/2` matches chosen polarity `c ∈ {-1, +1}`. -/
-def matchProb (c θ : Q) : Q := 1 / 2 + c * bias θ
+def matchProb (c θ : ℝ) : ℝ := 1 / 2 + c * bias θ
 
-theorem matchProb_pos (θ : Q) : matchProb 1 θ = θ := by
-  unfold matchProb bias
-  rw [Q.one_mul, Q.add_comm, Q.sub_add_cancel]
+lemma matchProb_pos (θ : ℝ) : matchProb 1 θ = θ := by
+  unfold matchProb bias; ring
 
-theorem matchProb_neg (θ : Q) : matchProb (-1) θ = 1 - θ := by
-  unfold matchProb bias
-  rw [Q.neg_one_mul, Q.sub_eq_add_neg, Q.sub_eq_add_neg, Q.neg_add, Q.neg_neg,
-      Q.add_comm (-θ) (1 / 2 : Q), ← Q.add_assoc,
-      show (1 / 2 : Q) + 1 / 2 = 1 by rw [← Q.half_eq_one_div_two]; exact Q.half_add_half]
+lemma matchProb_neg (θ : ℝ) : matchProb (-1) θ = 1 - θ := by
+  unfold matchProb bias; ring
 
 /-- Master factorization: under an independent product distribution `μ × ν`,
     the overall match probability is `1/2 + E_ν[c] * E_μ[bias θ]`. -/
 theorem match_prob_factorization
-    {α γ : Type _} [FinEnum α] [FinEnum γ]
+    {α γ : Type*} [Fintype α] [Fintype γ]
     (μ : FinDist α) (ν : FinDist γ)
-    (θ : α → Q) (c : γ → Q) :
-    finSum (fun p : α × γ => (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1))
+    (θ : α → ℝ) (c : γ → ℝ) :
+    (∑ p : α × γ, (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1))
       = 1 / 2 + ν.expect c * μ.expect (fun a => bias (θ a)) := by
-  rw [finSum_prod]
-  have h1 : ∀ a : α,
-      finSum (fun g : γ => (μ.w a * ν.w g) * matchProb (c g) (θ a))
-      = (1 / 2) * μ.w a * finSum ν.w
-        + (μ.w a * bias (θ a)) * finSum (fun g : γ => ν.w g * c g) := by
+  rw [Fintype.sum_prod_type]
+  have h1 : ∀ a, ∑ g : γ, (μ.w a * ν.w g) * matchProb (c g) (θ a)
+      = (1 / 2) * μ.w a * (∑ g : γ, ν.w g)
+        + (μ.w a * bias (θ a)) * (∑ g : γ, ν.w g * c g) := by
     intro a
-    unfold finSum matchProb
-    have hpt : ∀ g : γ,
-        (μ.w a * ν.w g) * (1 / 2 + c g * bias (θ a))
-        = (1 / 2) * μ.w a * ν.w g + (μ.w a * bias (θ a)) * (ν.w g * c g) := by
-      intro g
-      rw [Q.left_distrib]
-      congr 1
-      · rw [Q.mul_comm (μ.w a * ν.w g) (1 / 2), ← Q.mul_assoc]
-      · calc
-          (μ.w a * ν.w g) * (c g * bias (θ a))
-            = μ.w a * (ν.w g * (c g * bias (θ a))) := Q.mul_assoc _ _ _
-          _ = μ.w a * ((ν.w g * c g) * bias (θ a)) := by rw [Q.mul_assoc]
-          _ = μ.w a * (bias (θ a) * (ν.w g * c g)) := by rw [Q.mul_comm (ν.w g * c g)]
-          _ = (μ.w a * bias (θ a)) * (ν.w g * c g) := (Q.mul_assoc _ _ _).symm
-    rw [sumQ_congr (fun g _ => hpt g), sumQ_add, sumQ_mul_left, sumQ_mul_left]
-  unfold finSum FinDist.expect
-  have h1' : ∀ a ∈ (FinEnum.elems (α := α)),
-      sumQ (fun g => (μ.w a * ν.w g) * matchProb (c g) (θ a)) FinEnum.elems
-      = (1 / 2) * μ.w a + (μ.w a * bias (θ a)) * sumQ (fun g => ν.w g * c g) FinEnum.elems := by
-    intro a _
-    have := h1 a
-    unfold finSum at this
-    have hν : sumQ ν.w FinEnum.elems = 1 := ν.sum_eq_one
-    rw [this, hν, Q.mul_one]
-  rw [sumQ_congr h1', sumQ_add, sumQ_mul_left, sumQ_mul_right]
-  have hμ : sumQ μ.w FinEnum.elems = 1 := μ.sum_eq_one
-  rw [hμ, Q.mul_one, Q.mul_comm (sumQ (fun a => μ.w a * bias (θ a)) FinEnum.elems)]
-  rfl
+    simp_rw [matchProb, mul_add, Finset.sum_add_distrib, Finset.mul_sum]
+    congr 1 <;> refine Finset.sum_congr rfl fun g _ => ?_ <;> ring
+  simp_rw [h1, ν.sum_eq_one, mul_one]
+  rw [Finset.sum_add_distrib, ← Finset.mul_sum, ← Finset.sum_mul, μ.sum_eq_one, mul_one]
+  unfold FinDist.expect
+  ring
 
 /-- Exact characterization: match probability equals `1/2` iff either the choice is
     polarity-blind (`E[c] = 0`) OR the ensemble is bias-balanced (`E[bias θ] = 0`). -/
 theorem match_prob_eq_half_iff
-    {α γ : Type _} [FinEnum α] [FinEnum γ]
+    {α γ : Type*} [Fintype α] [Fintype γ]
     (μ : FinDist α) (ν : FinDist γ)
-    (θ : α → Q) (c : γ → Q) :
-    finSum (fun p : α × γ => (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1)) = 1 / 2
+    (θ : α → ℝ) (c : γ → ℝ) :
+    (∑ p : α × γ, (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1)) = 1 / 2
       ↔ ν.expect c = 0 ∨ μ.expect (fun a => bias (θ a)) = 0 := by
   rw [match_prob_factorization]
   constructor
   · intro h
-    have hmul : ν.expect c * μ.expect (fun a => bias (θ a)) = 0 := by
-      have h' : (1 / 2 : Q) + ν.expect c * μ.expect (fun a => bias (θ a)) = (1 / 2 : Q) + 0 := by
-        rw [Q.add_zero]
-        exact h
-      exact Q.add_left_cancel h'
-    exact Q.mul_eq_zero.mp hmul
+    have hmul : ν.expect c * μ.expect (fun a => bias (θ a)) = 0 := by linarith
+    exact mul_eq_zero.mp hmul
   · rintro (hc | hθ)
-    · rw [hc, Q.zero_mul, Q.add_zero]
-    · rw [hθ, Q.mul_zero, Q.add_zero]
+    · rw [hc, zero_mul, add_zero]
+    · rw [hθ, mul_zero, add_zero]
 
 /-- Uphill/downhill involution lemma: any weight-preserving involution `σ` that
     complements truth probabilities forces `E_μ[bias θ] = 0`.
     Note: `σ` does not even need to be fixed-point-free. -/
 theorem expect_bias_eq_zero_of_involution
-    {α : Type _} [FinEnum α]
-    (μ : FinDist α) (θ : α → Q)
-    (σ : α → α) (hσ : ∀ a, σ (σ a) = a)
+    {α : Type*} [Fintype α]
+    (μ : FinDist α) (θ : α → ℝ)
+    (σ : α → α) (hσ : Function.Involutive σ)
     (hw : ∀ a, μ.w (σ a) = μ.w a)
     (hθ : ∀ a, θ (σ a) = 1 - θ a) :
     μ.expect (fun a => bias (θ a)) = 0 := by
-  have hneg : ∀ a, μ.w (σ a) * bias (θ (σ a)) = -(μ.w a * bias (θ a)) := by
+  let e : α ≃ α := ⟨σ, σ, hσ, hσ⟩
+  have hneg : ∀ a, μ.w (e a) * bias (θ (e a)) = -(μ.w a * bias (θ a)) := by
     intro a
+    change μ.w (σ a) * bias (θ (σ a)) = -(μ.w a * bias (θ a))
     rw [hw a, hθ a]
-    have hbias_neg : bias (1 - θ a) = -(bias (θ a)) := by
-      unfold bias
-      rw [Q.sub_eq_add_neg, Q.sub_eq_add_neg, Q.sub_eq_add_neg, Q.neg_add, Q.neg_neg]
-      rw [Q.add_assoc, Q.add_comm (-(θ a)), ← Q.add_assoc]
-      have h12 : (1 : Q) + -(1 / 2 : Q) = 1 / 2 := Q.one_sub_half
-      rw [h12, Q.add_comm]
-    rw [hbias_neg, Q.mul_neg]
-  have hperm : (FinEnum.elems.map σ).Perm (FinEnum.elems (α := α)) :=
-    perm_map_involution FinEnum.nodup hσ (fun a _ => FinEnum.complete (σ a))
+    unfold bias
+    ring
   have hsum : μ.expect (fun a => bias (θ a)) = -μ.expect (fun a => bias (θ a)) := by
-    unfold FinDist.expect finSum
-    calc
-      sumQ (fun a => μ.w a * bias (θ a)) FinEnum.elems
-        = sumQ (fun a => μ.w a * bias (θ a)) (FinEnum.elems.map σ) :=
-            (sumQ_perm _ hperm).symm
-      _ = sumQ (fun a => μ.w (σ a) * bias (θ (σ a))) FinEnum.elems :=
-            sumQ_map _ σ FinEnum.elems
-      _ = sumQ (fun a => -(μ.w a * bias (θ a))) FinEnum.elems :=
-            sumQ_congr fun a _ => hneg a
-      _ = -(sumQ (fun a => μ.w a * bias (θ a)) FinEnum.elems) :=
-            sumQ_neg _ FinEnum.elems
-  exact Q.eq_zero_of_eq_neg hsum
+    unfold FinDist.expect
+    calc ∑ a, μ.w a * bias (θ a)
+        = ∑ a, μ.w (e a) * bias (θ (e a)) :=
+          (Equiv.sum_comp e (fun a => μ.w a * bias (θ a))).symm
+      _ = ∑ a, -(μ.w a * bias (θ a)) := Finset.sum_congr rfl fun a _ => hneg a
+      _ = -(∑ a, μ.w a * bias (θ a)) := Finset.sum_neg_distrib
+  linarith
 
-/-- Strengthened *Tractatus* 5.152: works for arbitrary biased / compound propositions
+/-- Strengthened Tractatus 5.152: works for arbitrary biased / compound propositions
     and ANY independent choice strategy `ν` (even deterministically picking `+1`). -/
-theorem tractatus_5_152_strengthened
-    {α γ : Type _} [FinEnum α] [FinEnum γ]
+theorem tractatus_5152_strengthened
+    {α γ : Type*} [Fintype α] [Fintype γ]
     (μ : FinDist α) (ν : FinDist γ)
-    (θ : α → Q) (c : γ → Q)
-    (σ : α → α) (hσ : ∀ a, σ (σ a) = a)
+    (θ : α → ℝ) (c : γ → ℝ)
+    (σ : α → α) (hσ : Function.Involutive σ)
     (hw : ∀ a, μ.w (σ a) = μ.w a)
     (hθ : ∀ a, θ (σ a) = 1 - θ a) :
-    finSum (fun p : α × γ => (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1)) = 1 / 2 := by
+    (∑ p : α × γ, (μ.w p.1 * ν.w p.2) * matchProb (c p.2) (θ p.1)) = 1 / 2 := by
   rw [match_prob_eq_half_iff]
   right
   exact expect_bias_eq_zero_of_involution μ θ σ hσ hw hθ
 
 /-- Probability that two i.i.d. draws from the same coin/proposition agree. -/
-def twoFlipAgree (θ : Q) : Q := θ ^ 2 + (1 - θ) ^ 2
+def twoFlipAgree (θ : ℝ) : ℝ := θ ^ 2 + (1 - θ) ^ 2
 
-private theorem add_add_add_comm (w x y z : Q) :
-    (w + x) + (y + z) = (w + y) + (x + z) := by
-  rw [Q.add_assoc, ← Q.add_assoc x y z, Q.add_comm x y, Q.add_assoc y x z, ← Q.add_assoc]
-
-private theorem add_sq_add_sub_sq (a b : Q) :
-    (a + b) ^ 2 + (a - b) ^ 2 = (2 : Q) * a ^ 2 + (2 : Q) * b ^ 2 := by
-  have h2 : (2 : Q) = 1 + 1 := by apply Quotient.sound; rfl
-  have hplus : (a + b) ^ 2 = (a ^ 2 + b ^ 2) + (a * b + a * b) := by
-    rw [Q.sq_eq, Q.sq_eq, Q.sq_eq, Q.left_distrib, Q.right_distrib, Q.right_distrib,
-        Q.mul_comm b a, add_add_add_comm (a * a) (a * b) (a * b) (b * b),
-        Q.add_comm (a * b) (b * b), add_add_add_comm]
-  have hminus : (a - b) ^ 2 = (a ^ 2 + b ^ 2) + (-(a * b) + -(a * b)) := by
-    rw [Q.sub_eq_add_neg, Q.sq_eq, Q.sq_eq, Q.sq_eq, Q.left_distrib, Q.right_distrib,
-        Q.right_distrib, Q.mul_neg, Q.neg_mul, Q.mul_neg, Q.neg_mul, Q.neg_neg,
-        Q.mul_comm b a, add_add_add_comm (a * a) (-(a * b)) (-(a * b)) (b * b),
-        Q.add_comm (-(a * b)) (b * b), add_add_add_comm]
-  have hcancel : (a * b + a * b) + (-(a * b) + -(a * b)) = 0 := by
-    rw [add_add_add_comm, Q.add_neg_self, Q.add_zero]
-  have h2a : (2 : Q) * a ^ 2 = a ^ 2 + a ^ 2 := by rw [h2, Q.right_distrib, Q.one_mul]
-  have h2b : (2 : Q) * b ^ 2 = b ^ 2 + b ^ 2 := by rw [h2, Q.right_distrib, Q.one_mul]
-  rw [hplus, hminus, add_add_add_comm, hcancel, Q.add_zero,
-      add_add_add_comm, ← h2a, ← h2b]
-
-theorem twoFlipAgree_eq (θ : Q) : twoFlipAgree θ = 1 / 2 + 2 * bias θ ^ 2 := by
-  unfold twoFlipAgree
-  have hθ : θ = 1 / 2 + bias θ := by
-    unfold bias
-    rw [Q.add_comm, Q.sub_add_cancel]
-  have h1θ : 1 - θ = 1 / 2 - bias θ := by
-    unfold bias
-    rw [Q.sub_eq_add_neg, Q.sub_eq_add_neg, Q.sub_eq_add_neg, Q.neg_add, Q.neg_neg,
-        Q.add_comm (-θ) (1 / 2 : Q), ← Q.add_assoc,
-        show (1 / 2 : Q) + 1 / 2 = 1 by rw [← Q.half_eq_one_div_two]; exact Q.half_add_half]
-  have hhalf_sq : (2 : Q) * (1 / 2 : Q) ^ 2 = 1 / 2 := by
-    apply Quotient.sound; rfl
-  have hstep : θ ^ 2 + (1 - θ) ^ 2 = (1 / 2 + bias θ) ^ 2 + (1 / 2 - bias θ) ^ 2 := by
-    rw [h1θ]
-    exact congrArg (fun x => x ^ 2 + (1 / 2 - bias θ) ^ 2) hθ
-  rw [hstep, add_sq_add_sub_sq, hhalf_sq]
+lemma twoFlipAgree_eq (θ : ℝ) : twoFlipAgree θ = 1 / 2 + 2 * bias θ ^ 2 := by
+  unfold twoFlipAgree bias; ring
 
 /-- Two-flip expectation exposes the mean squared bias `2 * E[Δ²]`. -/
 theorem expect_twoFlipAgree
-    {α : Type _} [FinEnum α] (μ : FinDist α) (θ : α → Q) :
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ) :
     μ.expect (fun a => twoFlipAgree (θ a))
       = 1 / 2 + 2 * μ.expect (fun a => bias (θ a) ^ 2) := by
-  unfold FinDist.expect finSum
-  have h : ∀ a ∈ (FinEnum.elems (α := α)),
-      μ.w a * twoFlipAgree (θ a)
+  unfold FinDist.expect
+  have h : ∀ a, μ.w a * twoFlipAgree (θ a)
       = (1 / 2) * μ.w a + 2 * (μ.w a * bias (θ a) ^ 2) := by
-    intro a _
-    rw [twoFlipAgree_eq, Q.left_distrib, Q.mul_comm (μ.w a) (1 / 2),
-        ← Q.mul_assoc, Q.mul_comm (μ.w a) 2, Q.mul_assoc]
-  rw [sumQ_congr h, sumQ_add, sumQ_mul_left, sumQ_mul_left]
-  have hμ : sumQ μ.w FinEnum.elems = 1 := μ.sum_eq_one
-  rw [hμ, Q.mul_one]
+    intro a; rw [twoFlipAgree_eq]; ring
+  simp_rw [h]
+  rw [Finset.sum_add_distrib, ← Finset.mul_sum, ← Finset.mul_sum, μ.sum_eq_one, mul_one]
 
 theorem twoFlipAgree_ge_half
-    {α : Type _} [FinEnum α] (μ : FinDist α) (θ : α → Q) :
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ) :
     1 / 2 ≤ μ.expect (fun a => twoFlipAgree (θ a)) := by
   rw [expect_twoFlipAgree]
-  have h : (0 : Q) ≤ μ.expect (fun a => bias (θ a) ^ 2) := by
-    unfold FinDist.expect finSum
-    exact sumQ_nonneg fun a _ => Q.mul_nonneg (μ.nonneg a) (Q.sq_nonneg _)
-  have h2 : (0 : Q) ≤ (2 : Q) * μ.expect (fun a => bias (θ a) ^ 2) :=
-    Q.mul_nonneg (by rw [show (2 : Q) = Quotient.mk PreQ.setoid ⟨2, 1, Nat.zero_lt_one⟩ from rfl,
-                         Q.nonneg_mk_iff]; decide) h
-  exact Q.le_add_of_nonneg_right h2
+  have h : 0 ≤ μ.expect (fun a => bias (θ a) ^ 2) := by
+    unfold FinDist.expect
+    exact Finset.sum_nonneg fun a _ => mul_nonneg (μ.nonneg a) (sq_nonneg _)
+  linarith
 
 /-- Sharpness boundary: two-flip agreement is `1/2` iff every proposition in the
     support of `μ` is genuinely unbiased (`θ a = 1/2`). -/
 theorem twoFlipAgree_eq_half_iff_all_fair
-    {α : Type _} [FinEnum α] (μ : FinDist α) (θ : α → Q) :
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ) :
     μ.expect (fun a => twoFlipAgree (θ a)) = 1 / 2
       ↔ ∀ a, μ.w a ≠ 0 → θ a = 1 / 2 := by
   rw [expect_twoFlipAgree]
-  have hnonneg : ∀ a ∈ (FinEnum.elems (α := α)), (0 : Q) ≤ μ.w a * bias (θ a) ^ 2 :=
-    fun a _ => Q.mul_nonneg (μ.nonneg a) (Q.sq_nonneg _)
+  have hnonneg : ∀ a ∈ (Finset.univ : Finset α), 0 ≤ μ.w a * bias (θ a) ^ 2 :=
+    fun a _ => mul_nonneg (μ.nonneg a) (sq_nonneg _)
   constructor
   · intro h a hwa
-    have hmul : (2 : Q) * μ.expect (fun b => bias (θ b) ^ 2) = 0 := by
-      have h' : (1 / 2 : Q) + 2 * μ.expect (fun b => bias (θ b) ^ 2) = (1 / 2 : Q) + 0 := by
-        rw [Q.add_zero]; exact h
-      exact Q.add_left_cancel h'
-    have hsum : sumQ (fun b => μ.w b * bias (θ b) ^ 2) FinEnum.elems = 0 :=
-      (Q.mul_eq_zero.mp hmul).resolve_left (Q.ofNat_ne_zero (n := 2) (by omega))
+    have hsum : ∑ b : α, μ.w b * bias (θ b) ^ 2 = 0 := by
+      unfold FinDist.expect at h; linarith
     have hterm : μ.w a * bias (θ a) ^ 2 = 0 :=
-      (sumQ_eq_zero_iff_of_nonneg hnonneg).mp hsum a (FinEnum.complete a)
-    have hsq : bias (θ a) ^ 2 = 0 := (Q.mul_eq_zero.mp hterm).resolve_left hwa
-    have hbias : bias (θ a) = 0 := Q.sq_eq_zero_iff.mp hsq
-    exact Q.sub_eq_zero.mp hbias
+      (Finset.sum_eq_zero_iff_of_nonneg hnonneg).mp hsum a (Finset.mem_univ a)
+    have hsq : bias (θ a) ^ 2 = 0 :=
+      (mul_eq_zero.mp hterm).resolve_left hwa
+    have hbias : bias (θ a) = 0 := sq_eq_zero_iff.mp hsq
+    unfold bias at hbias; linarith
   · intro hfair
     have hsum : μ.expect (fun a => bias (θ a) ^ 2) = 0 := by
-      unfold FinDist.expect finSum
-      rw [sumQ_eq_zero_iff_of_nonneg hnonneg]
-      intro a _
+      unfold FinDist.expect
+      refine Finset.sum_eq_zero fun a _ => ?_
       by_cases hwa : μ.w a = 0
-      · rw [hwa, Q.zero_mul]
-      · rw [bias, hfair a hwa, Q.sub_self, Q.sq_eq, Q.zero_mul, Q.mul_zero]
-    rw [hsum, Q.mul_zero, Q.add_zero]
+      · simp [hwa]
+      · simp [bias, hfair a hwa]
+    rw [hsum, mul_zero, add_zero]
 
-/-! ## Bridge to `LogicalProbability`: The 16 Truth-Functions Independent of `p₁` -/
+/-! ### MaxEnt & Pinsker Bridge -/
 
-/-- Uniform distribution over the 16 truth-functions of `(p₂, p₃)` (all independent of `p₁`). -/
+/-- Binary Shannon entropy in nats (uses Mathlib's convention `Real.log 0 = 0`). -/
+noncomputable def binaryEntropy (θ : ℝ) : ℝ :=
+  -(θ * Real.log θ + (1 - θ) * Real.log (1 - θ))
+
+/-- KL divergence `D_KL(Bern(θ) || Bern(1/2)) = ln 2 - H(θ)`: the information cost
+    (in nats) required to deviate from the zero-information ground state `1/2`. -/
+noncomputable def klFromHalf (θ : ℝ) : ℝ :=
+  Real.log 2 - binaryEntropy θ
+
+lemma binaryEntropy_zero : binaryEntropy 0 = 0 := by
+  unfold binaryEntropy; simp
+
+lemma binaryEntropy_one : binaryEntropy 1 = 0 := by
+  unfold binaryEntropy; simp
+
+lemma binaryEntropy_half : binaryEntropy (1 / 2) = Real.log 2 := by
+  unfold binaryEntropy
+  have hsub : (1 : ℝ) - 1 / 2 = 1 / 2 := by norm_num
+  have hlog : Real.log (1 / 2 : ℝ) = -Real.log 2 := by rw [one_div, Real.log_inv]
+  rw [hsub, hlog]; ring
+
+lemma klFromHalf_zero : klFromHalf 0 = Real.log 2 := by
+  unfold klFromHalf; rw [binaryEntropy_zero, sub_zero]
+
+lemma klFromHalf_one : klFromHalf 1 = Real.log 2 := by
+  unfold klFromHalf; rw [binaryEntropy_one, sub_zero]
+
+lemma klFromHalf_half : klFromHalf (1 / 2) = 0 := by
+  unfold klFromHalf; rw [binaryEntropy_half, sub_self]
+
+lemma binaryEntropy_one_sub (θ : ℝ) : binaryEntropy (1 - θ) = binaryEntropy θ := by
+  unfold binaryEntropy
+  have h : 1 - (1 - θ) = θ := by ring
+  rw [h]; ring
+
+lemma klFromHalf_one_sub (θ : ℝ) : klFromHalf (1 - θ) = klFromHalf θ := by
+  unfold klFromHalf; rw [binaryEntropy_one_sub]
+
+lemma bias_one_sub (θ : ℝ) : bias (1 - θ) = -bias θ := by
+  unfold bias; ring
+
+lemma one_half_le_log_two : (1 / 2 : ℝ) ≤ Real.log 2 := by
+  have h := Real.log_le_sub_one_of_pos (by norm_num : (0 : ℝ) < 1 / 2)
+  have hlog : Real.log (1 / 2 : ℝ) = -Real.log 2 := by rw [one_div, Real.log_inv]
+  rw [hlog] at h
+  linarith
+
+/-- Half-interval core of binary Pinsker: on `[1/2, 1)`, the second derivative of
+    `f(t) = D_KL(t || 1/2) - 2(t - 1/2)²` is `(2t - 1)² / (t(1 - t)) ≥ 0`. -/
+private lemma binary_pinsker_Ico {θ : ℝ} (hθ : θ ∈ Set.Ico (1 / 2 : ℝ) 1) :
+    2 * bias θ ^ 2 ≤ klFromHalf θ := by
+  let f : ℝ → ℝ := fun t => klFromHalf t - 2 * bias t ^ 2
+  let g : ℝ → ℝ := fun t => Real.log t - Real.log (1 - t) - 4 * t + 2
+  let g' : ℝ → ℝ := fun t => t⁻¹ + (1 - t)⁻¹ - 4
+  have hg_deriv : ∀ x ∈ Set.Ico (1 / 2 : ℝ) 1, HasDerivAt g (g' x) x := by
+    intro x hx
+    have hx0 : x ≠ 0 := by linarith [hx.1]
+    have h1x0 : 1 - x ≠ 0 := by linarith [hx.2]
+    have h1 : HasDerivAt Real.log x⁻¹ x := Real.hasDerivAt_log hx0
+    have hsub : HasDerivAt (fun t : ℝ => 1 - t) (0 - 1) x :=
+      (hasDerivAt_const x (1 : ℝ)).sub (hasDerivAt_id x)
+    have h2 : HasDerivAt (fun t : ℝ => Real.log (1 - t)) ((1 - x)⁻¹ * (0 - 1)) x :=
+      (Real.hasDerivAt_log h1x0).comp x hsub
+    have h3 : HasDerivAt (fun t : ℝ => 4 * t) (4 * 1) x :=
+      (hasDerivAt_id x).const_mul 4
+    have h4 := ((h1.sub h2).sub h3).add (hasDerivAt_const x (2 : ℝ))
+    convert h4 using 1
+    dsimp [g']; ring
+  have hg'_nonneg : ∀ x ∈ Set.Ico (1 / 2 : ℝ) 1, 0 ≤ g' x := by
+    intro x hx
+    have hx_pos : 0 < x := by linarith [hx.1]
+    have h1x_pos : 0 < 1 - x := by linarith [hx.2]
+    have hx0 : x ≠ 0 := hx_pos.ne'
+    have h1x0 : 1 - x ≠ 0 := h1x_pos.ne'
+    have h_eq : g' x = (2 * x - 1) ^ 2 / (x * (1 - x)) := by
+      dsimp [g']; field_simp [hx0, h1x0]; ring
+    rw [h_eq]
+    exact div_nonneg (sq_nonneg _) (mul_nonneg hx_pos.le h1x_pos.le)
+  have hg_mono : MonotoneOn g (Set.Ico (1 / 2 : ℝ) 1) := by
+    refine monotoneOn_of_deriv_nonneg (convex_Ico (1 / 2 : ℝ) 1) ?_ ?_ ?_
+    · exact fun x hx => (hg_deriv x hx).continuousAt.continuousWithinAt
+    · exact fun x hx => (hg_deriv x (interior_subset hx)).differentiableAt.differentiableWithinAt
+    · intro x hx
+      rw [(hg_deriv x (interior_subset hx)).deriv]
+      exact hg'_nonneg x (interior_subset hx)
+  have hg_nonneg : ∀ x ∈ Set.Ico (1 / 2 : ℝ) 1, 0 ≤ g x := by
+    intro x hx
+    have hhalf_mem : (1 / 2 : ℝ) ∈ Set.Ico (1 / 2 : ℝ) 1 := ⟨le_rfl, by norm_num⟩
+    have hle := hg_mono hhalf_mem hx hx.1
+    have hg_half : g (1 / 2) = 0 := by
+      dsimp [g]
+      have hsub : (1 : ℝ) - 1 / 2 = 1 / 2 := by norm_num
+      rw [hsub]; ring
+    rwa [hg_half] at hle
+  have hf_deriv : ∀ x ∈ Set.Ico (1 / 2 : ℝ) 1, HasDerivAt f (g x) x := by
+    intro x hx
+    have hx0 : x ≠ 0 := by linarith [hx.1]
+    have h1x0 : 1 - x ≠ 0 := by linarith [hx.2]
+    have h1 : HasDerivAt (fun t => t * Real.log t) (1 * Real.log x + x * x⁻¹) x :=
+      (hasDerivAt_id x).mul (Real.hasDerivAt_log hx0)
+    have hsub : HasDerivAt (fun t : ℝ => 1 - t) (0 - 1) x :=
+      (hasDerivAt_const x (1 : ℝ)).sub (hasDerivAt_id x)
+    have hlog2 : HasDerivAt (fun t : ℝ => Real.log (1 - t)) ((1 - x)⁻¹ * (0 - 1)) x :=
+      (Real.hasDerivAt_log h1x0).comp x hsub
+    have h2 : HasDerivAt (fun t => (1 - t) * Real.log (1 - t))
+        ((0 - 1) * Real.log (1 - x) + (1 - x) * ((1 - x)⁻¹ * (0 - 1))) x :=
+      hsub.mul hlog2
+    have h_ent : HasDerivAt binaryEntropy
+        (-((1 * Real.log x + x * x⁻¹)
+          + ((0 - 1) * Real.log (1 - x) + (1 - x) * ((1 - x)⁻¹ * (0 - 1))))) x :=
+      (h1.add h2).neg
+    have h_kl : HasDerivAt klFromHalf
+        (0 - -((1 * Real.log x + x * x⁻¹)
+          + ((0 - 1) * Real.log (1 - x) + (1 - x) * ((1 - x)⁻¹ * (0 - 1))))) x :=
+      (hasDerivAt_const x (Real.log 2)).sub h_ent
+    have h_bias : HasDerivAt bias (1 - 0) x :=
+      (hasDerivAt_id x).sub (hasDerivAt_const x (1 / 2 : ℝ))
+    have h_sq : HasDerivAt (fun t => 2 * bias t ^ 2)
+        (2 * ((2 : ℕ) * bias x ^ (2 - 1) * (1 - 0))) x :=
+      (h_bias.pow 2).const_mul 2
+    have hf_raw := h_kl.sub h_sq
+    convert hf_raw using 1
+    have h21 : (2 - 1 : ℕ) = 1 := rfl
+    rw [h21, pow_one]
+    dsimp [g, bias]
+    field_simp [hx0, h1x0]
+    ring
+  have hf_mono : MonotoneOn f (Set.Ico (1 / 2 : ℝ) 1) := by
+    refine monotoneOn_of_deriv_nonneg (convex_Ico (1 / 2 : ℝ) 1) ?_ ?_ ?_
+    · exact fun x hx => (hf_deriv x hx).continuousAt.continuousWithinAt
+    · exact fun x hx => (hf_deriv x (interior_subset hx)).differentiableAt.differentiableWithinAt
+    · intro x hx
+      rw [(hf_deriv x (interior_subset hx)).deriv]
+      exact hg_nonneg x (interior_subset hx)
+  have hhalf_mem : (1 / 2 : ℝ) ∈ Set.Ico (1 / 2 : ℝ) 1 := ⟨le_rfl, by norm_num⟩
+  have hle := hf_mono hhalf_mem hθ hθ.1
+  have hf_half : f (1 / 2) = 0 := by
+    dsimp [f]; rw [klFromHalf_half]; unfold bias; ring
+  dsimp [f] at hle
+  linarith
+
+/-- Binary Pinsker's inequality on `[0, 1]`: deviating from `1/2` by `Δ = θ - 1/2`
+    strictly costs at least `2 Δ²` nats of information. -/
+theorem binary_pinsker {θ : ℝ} (hθ : θ ∈ Set.Icc (0 : ℝ) 1) :
+    2 * bias θ ^ 2 ≤ klFromHalf θ := by
+  rcases eq_or_lt_of_le hθ.1 with rfl | h0
+  · rw [klFromHalf_zero]; unfold bias; ring_nf; linarith [one_half_le_log_two]
+  rcases eq_or_lt_of_le hθ.2 with rfl | h1
+  · rw [klFromHalf_one]; unfold bias; ring_nf; linarith [one_half_le_log_two]
+  by_cases hhalf : (1 / 2 : ℝ) ≤ θ
+  · exact binary_pinsker_Ico ⟨hhalf, h1⟩
+  · have hsym : 1 - θ ∈ Set.Ico (1 / 2 : ℝ) 1 := ⟨by linarith, by linarith⟩
+    have h := binary_pinsker_Ico hsym
+    rw [klFromHalf_one_sub, bias_one_sub, neg_sq] at h
+    exact h
+
+/-- MaxEnt upper bound: binary entropy never exceeds `ln 2`. -/
+theorem binaryEntropy_le_log_two {θ : ℝ} (hθ : θ ∈ Set.Icc (0 : ℝ) 1) :
+    binaryEntropy θ ≤ Real.log 2 := by
+  have hp := binary_pinsker hθ
+  have hsq : 0 ≤ 2 * bias θ ^ 2 := by positivity
+  unfold klFromHalf at hp
+  linarith
+
+/-- MaxEnt uniqueness: `θ = 1/2` is the unique zero-information / maximum-entropy point. -/
+theorem binaryEntropy_eq_log_two_iff {θ : ℝ} (hθ : θ ∈ Set.Icc (0 : ℝ) 1) :
+    binaryEntropy θ = Real.log 2 ↔ θ = 1 / 2 := by
+  constructor
+  · intro h
+    have hp := binary_pinsker hθ
+    unfold klFromHalf at hp
+    have hsq : bias θ ^ 2 = 0 := by nlinarith [sq_nonneg (bias θ)]
+    have hbias : bias θ = 0 := sq_eq_zero_iff.mp hsq
+    unfold bias at hbias; linarith
+  · rintro rfl
+    exact binaryEntropy_half
+
+theorem klFromHalf_nonneg {θ : ℝ} (hθ : θ ∈ Set.Icc (0 : ℝ) 1) :
+    0 ≤ klFromHalf θ :=
+  le_trans (by positivity) (binary_pinsker hθ)
+
+theorem klFromHalf_eq_zero_iff {θ : ℝ} (hθ : θ ∈ Set.Icc (0 : ℝ) 1) :
+    klFromHalf θ = 0 ↔ θ = 1 / 2 := by
+  unfold klFromHalf
+  rw [sub_eq_zero, eq_comm]
+  exact binaryEntropy_eq_log_two_iff hθ
+
+/-- Ensemble identity: average KL cost equals `ln 2 - E_μ[H(θ)]`.
+    When the ensemble is polarity-balanced (`E[θ] = 1/2`), this is literally the
+    mutual information `I(X; S) = H(X) - H(X | S)` hidden inside the proposition's identity. -/
+theorem expect_klFromHalf_eq_log_two_sub_expect_entropy
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ) :
+    μ.expect (fun a => klFromHalf (θ a))
+      = Real.log 2 - μ.expect (fun a => binaryEntropy (θ a)) := by
+  unfold FinDist.expect klFromHalf
+  simp_rw [mul_sub]
+  rw [Finset.sum_sub_distrib, ← Finset.sum_mul, μ.sum_eq_one, one_mul]
+
+/-- Ensemble Pinsker / Two-Flip Information Bridge: the excess agreement on a second flip
+    is bounded above by the average information needed to specify the propositions. -/
+theorem twoFlipAgree_sub_half_le_expect_kl
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ)
+    (hθ : ∀ a, θ a ∈ Set.Icc (0 : ℝ) 1) :
+    μ.expect (fun a => twoFlipAgree (θ a)) - 1 / 2
+      ≤ μ.expect (fun a => klFromHalf (θ a)) := by
+  rw [expect_twoFlipAgree]
+  have h_lhs : 1 / 2 + 2 * μ.expect (fun a => bias (θ a) ^ 2) - 1 / 2
+      = ∑ a, μ.w a * (2 * bias (θ a) ^ 2) := by
+    unfold FinDist.expect
+    rw [add_sub_cancel_left, Finset.mul_sum]
+    refine Finset.sum_congr rfl fun a _ => by ring
+  rw [h_lhs]
+  unfold FinDist.expect
+  exact Finset.sum_le_sum fun a _ => mul_le_mul_of_nonneg_left (binary_pinsker (hθ a)) (μ.nonneg a)
+
+/-- Unified epistemic equivalence: maximum ensemble entropy, zero information cost,
+    two-flip neutrality, and pointwise fairness (`θ = 1/2`) are all logically equivalent. -/
+theorem expect_klFromHalf_eq_zero_iff_all_fair
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ)
+    (hθ : ∀ a, θ a ∈ Set.Icc (0 : ℝ) 1) :
+    μ.expect (fun a => klFromHalf (θ a)) = 0
+      ↔ ∀ a, μ.w a ≠ 0 → θ a = 1 / 2 := by
+  have hnonneg : ∀ a ∈ (Finset.univ : Finset α), 0 ≤ μ.w a * klFromHalf (θ a) :=
+    fun a _ => mul_nonneg (μ.nonneg a) (klFromHalf_nonneg (hθ a))
+  constructor
+  · intro h a hwa
+    have hterm : μ.w a * klFromHalf (θ a) = 0 :=
+      (Finset.sum_eq_zero_iff_of_nonneg hnonneg).mp h a (Finset.mem_univ a)
+    have hkl : klFromHalf (θ a) = 0 := (mul_eq_zero.mp hterm).resolve_left hwa
+    exact (klFromHalf_eq_zero_iff (hθ a)).mp hkl
+  · intro hfair
+    unfold FinDist.expect
+    refine Finset.sum_eq_zero fun a _ => ?_
+    by_cases hwa : μ.w a = 0
+    · simp [hwa]
+    · dsimp only
+      rw [hfair a hwa, klFromHalf_half, mul_zero]
+
+theorem maxEnt_iff_twoFlip_neutral
+    {α : Type*} [Fintype α] (μ : FinDist α) (θ : α → ℝ)
+    (hθ : ∀ a, θ a ∈ Set.Icc (0 : ℝ) 1) :
+    μ.expect (fun a => binaryEntropy (θ a)) = Real.log 2
+      ↔ μ.expect (fun a => twoFlipAgree (θ a)) = 1 / 2 := by
+  have h1 : μ.expect (fun a => binaryEntropy (θ a)) = Real.log 2
+      ↔ μ.expect (fun a => klFromHalf (θ a)) = 0 := by
+    rw [expect_klFromHalf_eq_log_two_sub_expect_entropy, sub_eq_zero, eq_comm]
+  rw [h1, expect_klFromHalf_eq_zero_iff_all_fair μ θ hθ, ← twoFlipAgree_eq_half_iff_all_fair]
+
+/-! ### Bridge to `LogicalProbability`: The 16 Truth-Functions Independent of `p₁` -/
+
+section TractarianBridge
+
+open LogicalProbability
+
+/-- Conditional truth probability `P(truthFunc2 c | p₁)` as a real number in `[0, 1]`. -/
+noncomputable def theta16 (c : Fin 16) : ℝ :=
+  (truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) / (truthGrounds p₁ : ℝ)
+
+/-- Uniform distribution over all 16 truth-functions of `(p₂, p₃)`. -/
 def uniform16 : FinDist (Fin 16) where
-  w := fun _ => (1 : Q) / 16
-  nonneg := fun _ => by
-    change (0 : Q) ≤ Quotient.mk PreQ.setoid _
-    rw [Q.nonneg_mk_iff]
-    decide
-  sum_eq_one := by decide
+  w := fun _ => 1 / 16
+  nonneg := fun _ => by norm_num
+  sum_eq_one := by simp
 
-/-- Deterministic choice strategy picking polarity `+1` (no randomization needed!). -/
+/-- Deterministic choice strategy picking polarity `+1`. -/
 def detPlus : FinDist Unit where
   w := fun _ => 1
-  nonneg := fun _ => by
-    change (0 : Q) ≤ Quotient.mk PreQ.setoid ⟨1, 1, Nat.zero_lt_one⟩
-    rw [Q.nonneg_mk_iff]
-    decide
-  sum_eq_one := by decide
+  nonneg := fun _ => by norm_num
+  sum_eq_one := by simp
 
 /-- Bitwise complement on 4-bit truth-table codes corresponds to logical negation `¬ₗ`. -/
 def negCode (c : Fin 16) : Fin 16 := ⟨15 - c.val, by omega⟩
 
-theorem negCode_involutive (c : Fin 16) : negCode (negCode c) = c := by
+lemma negCode_involutive : Function.Involutive negCode := by
+  intro c
   apply Fin.ext
   show 15 - (15 - c.val) = c.val
   omega
 
+private lemma truthGrounds_p1 : truthGrounds p₁ = 4 := by decide
+
+private lemma truthGrounds_negCode (c : Fin 16) :
+    truthGrounds (truthFunc2 (negCode c) ∧ₗ p₁) + truthGrounds (truthFunc2 c ∧ₗ p₁) = 4 := by
+  fin_cases c <;> decide
+
+lemma theta16_negCode (c : Fin 16) : theta16 (negCode c) = 1 - theta16 c := by
+  unfold theta16
+  have hadd := truthGrounds_negCode c
+  have hp1 := truthGrounds_p1
+  have hcast : (truthGrounds (truthFunc2 (negCode c) ∧ₗ p₁) : ℝ)
+      + (truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) = 4 := by
+    exact_mod_cast hadd
+  rw [hp1]
+  push_cast
+  linarith
+
+lemma theta16_mem_Icc (c : Fin 16) : theta16 c ∈ Set.Icc (0 : ℝ) 1 := by
+  unfold theta16
+  have hp1 := truthGrounds_p1
+  have hle : truthGrounds (truthFunc2 c ∧ₗ p₁) ≤ 4 := by
+    have := truthGrounds_negCode c; omega
+  have hle' : (truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) ≤ 4 := by exact_mod_cast hle
+  rw [hp1]
+  push_cast
+  constructor
+  · positivity
+  · linarith
+
 /--
-Concrete witness tying `Tractatus5152` directly to `LogicalProbability`:
-For the 16 truth-functions `θ c = P(truthFunc2 c | p₁)` independent of `p₁`:
-1. Single-draw match probability is **exactly `1 / 2`** (even under deterministic `+1` choice!),
-   via `tractatus_5_152_strengthened` with the negation involution `negCode`.
+Concrete witness tying all three pillars together on the 16 truth-functions independent of `p₁`:
+1. Single-draw match probability is **exactly `1 / 2`** (even under deterministic `+1` choice),
+   via `tractatus_5152_strengthened`.
 2. Two-flip agreement is **strictly greater than `1 / 2`** — specifically `5 / 8` —
-   witnessing the sharpness boundary (`twoFlipAgree_eq_half_iff_all_fair`), because
-   asymmetric compounds like `p₂ ∧ p₃` have `P = 1/4 ≠ 1/2`.
+   so `1 / 8` of excess agreement leaks out on a second draw.
+3. By Ensemble Pinsker (`twoFlipAgree_sub_half_le_expect_kl`), the average information cost
+   `E_μ[D_KL(θ || 1/2)]` is at least `1 / 8` nats, strictly bounded away from `0`.
 -/
-theorem all16_single_half_but_twoFlip_five_eighths :
-    finSum (fun p : Fin 16 × Unit =>
-      (uniform16.w p.1 * detPlus.w p.2) *
-        matchProb (1 : Q) (P(truthFunc2 p.1 | p₁))) = 1 / 2 ∧
-    uniform16.expect (fun c => twoFlipAgree (P(truthFunc2 c | p₁))) = (5 : Q) / 8 ∧
-    uniform16.expect (fun c => twoFlipAgree (P(truthFunc2 c | p₁))) ≠ 1 / 2 := by
-  refine ⟨?_, by decide, by decide⟩
-  exact tractatus_5_152_strengthened uniform16 detPlus
-    (fun c => P(truthFunc2 c | p₁)) (fun _ => 1)
-    negCode negCode_involutive (fun _ => rfl) (by decide)
+theorem all16_single_half_twoFlip_and_pinsker :
+    (∑ p : Fin 16 × Unit,
+      (uniform16.w p.1 * detPlus.w p.2) * matchProb (1 : ℝ) (theta16 p.1)) = 1 / 2 ∧
+    uniform16.expect (fun c => twoFlipAgree (theta16 c)) = 5 / 8 ∧
+    (1 / 8 : ℝ) ≤ uniform16.expect (fun c => klFromHalf (theta16 c)) := by
+  have h1 : (∑ p : Fin 16 × Unit,
+      (uniform16.w p.1 * detPlus.w p.2) * matchProb (1 : ℝ) (theta16 p.1)) = 1 / 2 :=
+    tractatus_5152_strengthened uniform16 detPlus theta16 (fun _ => 1)
+      negCode negCode_involutive (fun _ => rfl) theta16_negCode
+  have h2 : uniform16.expect (fun c => twoFlipAgree (theta16 c)) = 5 / 8 := by
+    have hnat : (∑ c : Fin 16,
+        (truthGrounds (truthFunc2 c ∧ₗ p₁) ^ 2 +
+          (4 - truthGrounds (truthFunc2 c ∧ₗ p₁)) ^ 2)) = 160 := by decide
+    have hreal : (∑ c : Fin 16,
+        ((truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) ^ 2 +
+          (4 - (truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ)) ^ 2)) = 160 := by
+      have hcast : (∑ c : Fin 16,
+          ((truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) ^ 2 +
+            ((4 - truthGrounds (truthFunc2 c ∧ₗ p₁) : ℕ) : ℝ) ^ 2)) = 160 := by
+        exact_mod_cast hnat
+      rw [← hcast]
+      refine Finset.sum_congr rfl fun c _ => ?_
+      have hle : truthGrounds (truthFunc2 c ∧ₗ p₁) ≤ 4 := by
+        have := truthGrounds_negCode c; omega
+      rw [Nat.cast_sub hle]
+      norm_num
+    have hpt : ∀ c : Fin 16,
+        uniform16.w c * twoFlipAgree (theta16 c) =
+          (1 / 256 : ℝ) *
+            ((truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ) ^ 2 +
+              (4 - (truthGrounds (truthFunc2 c ∧ₗ p₁) : ℝ)) ^ 2) := by
+      intro c
+      unfold uniform16 twoFlipAgree theta16
+      rw [truthGrounds_p1]
+      push_cast
+      ring
+    unfold FinDist.expect
+    simp_rw [hpt]
+    rw [← Finset.mul_sum, hreal]
+    norm_num
+  have h3 : (1 / 8 : ℝ) ≤ uniform16.expect (fun c => klFromHalf (theta16 c)) := by
+    have hp := twoFlipAgree_sub_half_le_expect_kl uniform16 theta16 theta16_mem_Icc
+    linarith
+  exact ⟨h1, h2, h3⟩
+
+/-- Concrete information-cost lower bounds for the three canonical truth-table slots:
+    - Elementary `p₂`: `θ = 1/2`, `D_KL = 0`, `2Δ² = 0`
+    - Conjunction `p₂ ∧ p₃`: `θ = 1/4`, `2Δ² = 1/8 = 0.125 ≤ D_KL(1/4 || 1/2)`
+    - Tautology / Contradiction: `θ ∈ {1, 0}`, `2Δ² = 1/2 = 0.5 ≤ ln 2 = D_KL` -/
+theorem canonical_slot_information_costs :
+    (klFromHalf (1 / 2) = 0 ∧ 2 * bias (1 / 2) ^ 2 = 0) ∧
+    (2 * bias (1 / 4) ^ 2 = 1 / 8 ∧ (1 / 8 : ℝ) ≤ klFromHalf (1 / 4)) ∧
+    (2 * bias 1 ^ 2 = 1 / 2 ∧ klFromHalf 1 = Real.log 2 ∧ (1 / 2 : ℝ) ≤ klFromHalf 1) ∧
+    (2 * bias 0 ^ 2 = 1 / 2 ∧ klFromHalf 0 = Real.log 2 ∧ (1 / 2 : ℝ) ≤ klFromHalf 0) := by
+  have h14 : (1 / 4 : ℝ) ∈ Set.Icc (0 : ℝ) 1 := ⟨by norm_num, by norm_num⟩
+  have hp14 := binary_pinsker h14
+  have hb14 : 2 * bias (1 / 4) ^ 2 = 1 / 8 := by unfold bias; norm_num
+  refine ⟨⟨klFromHalf_half, by unfold bias; norm_num⟩,
+          ⟨hb14, by linarith⟩,
+          ⟨by unfold bias; norm_num, klFromHalf_one, by rw [klFromHalf_one]; exact one_half_le_log_two⟩,
+          ⟨by unfold bias; norm_num, klFromHalf_zero, by rw [klFromHalf_zero]; exact one_half_le_log_two⟩⟩
+
+end TractarianBridge
+
+end
 
 end Tractatus5152
